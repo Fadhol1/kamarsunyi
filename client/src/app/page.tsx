@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import PreJoinModal from '@/components/PreJoinModal';
 import { ROOMS, type RoomTheme } from '@/lib/rooms';
-import { getSocket } from '@/lib/socket';
+import { subscribeLobbyCounts } from '@/lib/realtime';
 import { EMPTY_STATS, getStats, saveSessionConfig, subscribeStats, type PersonalStats } from '@/lib/storage';
 import { formatDuration } from '@/lib/time';
 import type { RoomsCount, SessionConfig } from '@/lib/types';
@@ -23,27 +23,7 @@ export default function LobbyPage() {
   }, []);
 
   useEffect(() => {
-    const socket = getSocket();
-    const request = () => {
-      setConnected(true);
-      socket.emit('get_rooms_count', (data: RoomsCount) => setCounts(data));
-    };
-    const onDisconnect = () => setConnected(false);
-    const onError = () => setConnected(false);
-
-    socket.on('rooms_count', setCounts);
-    socket.on('connect', request);
-    socket.on('disconnect', onDisconnect);
-    socket.on('connect_error', onError);
-    if (socket.connected) request();
-    else if (!socket.active) socket.connect();
-
-    return () => {
-      socket.off('rooms_count', setCounts);
-      socket.off('connect', request);
-      socket.off('disconnect', onDisconnect);
-      socket.off('connect_error', onError);
-    };
+    return subscribeLobbyCounts(setCounts, setConnected);
   }, []);
 
   const handleJoin = (config: SessionConfig) => {

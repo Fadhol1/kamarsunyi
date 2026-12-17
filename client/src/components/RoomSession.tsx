@@ -13,8 +13,8 @@ import TimerPanel from './TimerPanel';
 import { useFocusTimer } from '@/hooks/useFocusTimer';
 import { useIdleDetection } from '@/hooks/useIdleDetection';
 import { getAmbientEngine } from '@/lib/ambient';
+import { connectRoomSession, type RoomSessionConnection } from '@/lib/realtime';
 import type { RoomTheme } from '@/lib/rooms';
-import { getSocket } from '@/lib/socket';
 import { addFocusSeconds, clearSessionConfig, getStats, incrementSessions } from '@/lib/storage';
 import { formatClock } from '@/lib/time';
 import type {
@@ -53,8 +53,9 @@ interface RoomSessionProps {
 
 export default function RoomSession({ room, config, onConfigChange }: RoomSessionProps) {
   const router = useRouter();
-  const socket = useMemo(() => getSocket(), []);
   const timer = useFocusTimer(config.durationSeconds);
+  const connRef = useRef<RoomSessionConnection | null>(null);
+  const selfIdRef = useRef<string | null>(null);
 
   const [users, setUsers] = useState<RoomUser[]>([]);
   const [selfId, setSelfId] = useState<string | null>(null);
@@ -101,109 +102,79 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
     }
   }, []);
 
-  /* ---------------------------- Socket lifecycle ---------------------------- */
+  /* ---------------------------- Realtime lifecycle ---------------------------- */
 
   useEffect(() => {
-    const join = () => {
-      setConnected(true);
-      socket.emit(
-        'join_room',
-        {
-          roomId: room.id,
-          username: config.username,
-          avatar: config.avatar,
-          task: taskRef.current,
-          durationSeconds: config.durationSeconds,
-          status: statusRef.current,
-          timer: timerRef.current.getSnapshot(),
-        },
-        (res: { ok: boolean; error?: string; socketId?: string; serverNow?: number }) => {
-          if (res?.ok) {
-            setSelfId(res.socketId ?? socket.id ?? null);
-            setJoined(true);
-            setJoinError(null);
-            if (res.serverNow) setServerOffset(res.serverNow - Date.now());
-          } else {
-            setJoinError(res?.error ?? 'Gagal masuk ruangan.');
-          }
-        },
-      );
-    };
-
-    const onState = (payload: RoomStatePayload) => {
-      if (payload.roomId !== room.id) return;
-      setUsers(payload.users);
-      setDemoBots(payload.demoBots);
-      setServerOffset(payload.serverNow - Date.now());
-    };
-
-    const onReaction = (e: ReactionEvent) => {
-      if (e.roomId !== room.id) return;
-      const item: FloatingReaction = {
-        id: e.id,
-        targetSocketId: e.targetSocketId,
-        type: e.reactionType,
-        drift: Math.round((Math.random() - 0.5) * 28),
-      };
-      setReactions((r) => [...r, item]);
-      setTimeout(() => setReactions((r) => r.filter((x) => x.id !== item.id)), REACTION_LIFETIME_MS);
-      if (e.targetSocketId === socket.id) {
-        pushToast(
-          e.reactionType === 'coffee'
-            ? `${e.fromUsername} mengangkat kopi untukmu`
-            : `${e.fromUsername} memberimu semangat`,
-          e.reactionType,
+    const conn = connectRoomSession({
+      roomId: room.id,
+      config: { ...config, task: taskRef.current },
+      initialStatus: statusRef.current,
+      initialTimer: timerRef.current.getSnapshot(),
+      onJoined: ({ selfId: id, serverNow }) => {
+        selfIdRef.current = id;
+        setSelfId(id);
+        setJoined(true);
+        setJoinError(null);
+        setServerOffset(serverNow - Date.now());
+      },
+      onRoomState: (payload: RoomStatePayload) => {
+        if (payload.roomId !== room.id) return;
+        setUsers(payload.users);
+        setDemoBots(payload.demoBots);
+        setServerOffset(payload.serverNow - Date.now());
+      },
+      onReaction: (e: ReactionEvent) => {
+        if (e.roomId !== room.id) return;
+        const item: FloatingReaction = {
+          id: e.id,
+          targetSocketId: e.targetSocketId,
+          type: e.reactionType,
+          drift: Math.round((Math.random() - 0.5) * 28),
+        };
+        setReactions((r) => [...r, item]);
+        setTimeout(() => setReactions((r) => r.filter((x) => x.id !== item.id)), REACTION_LIFETIME_MS);
+        if (e.targetSocketId === selfIdRef.current) {
+          pushToast(
+            e.reactionType === 'coffee'
+              ? `${e.fromUsername} mengangkat kopi untukmu`
+              : `${e.fromUsername} memberimu semangat`,
+            e.reactionType,
+          );
+        }
+      },
+      onCompleted: (e: UserCompletedEvent) => {
+        if (e.roomId !== room.id) return;
+        setGlowing((g) => ({ ...g, [e.socketId]: true }));
+        setTimeout(
+          () =>
+            setGlowing((g) => {
+              const next = { ...g };
+              delete next[e.socketId];
+              return next;
+            }),
+          GLOW_LIFETIME_MS,
         );
-      }
-    };
+        if (e.socketId !== selfIdRef.current) pushToast(`${e.username} menyelesaikan satu sesi fokus`, 'complete');
+      },
+      onConnectionChange: (isConnected) => {
+        setConnected(isConnected);
+        if (!isConnected) setJoined(false);
+      },
+      onError: (msg) => setJoinError(msg),
+    });
 
-    const onCompleted = (e: UserCompletedEvent) => {
-      if (e.roomId !== room.id) return;
-      setGlowing((g) => ({ ...g, [e.socketId]: true }));
-      setTimeout(
-        () =>
-          setGlowing((g) => {
-            const next = { ...g };
-            delete next[e.socketId];
-            return next;
-          }),
-        GLOW_LIFETIME_MS,
-      );
-      if (e.socketId !== socket.id) pushToast(`${e.username} menyelesaikan satu sesi fokus`, 'complete');
-    };
-
-    const onDisconnect = () => {
-      setConnected(false);
-      setJoined(false);
-    };
-    const onConnectError = () => setConnected(false);
-
-    socket.on('connect', join);
-    socket.on('disconnect', onDisconnect);
-    socket.on('connect_error', onConnectError);
-    socket.on('room_state', onState);
-    socket.on('receive_reaction', onReaction);
-    socket.on('user_completed', onCompleted);
-
-    if (socket.connected) join();
-    else if (!socket.active) socket.connect();
-
+    connRef.current = conn;
     return () => {
-      socket.off('connect', join);
-      socket.off('disconnect', onDisconnect);
-      socket.off('connect_error', onConnectError);
-      socket.off('room_state', onState);
-      socket.off('receive_reaction', onReaction);
-      socket.off('user_completed', onCompleted);
-      socket.emit('leave_room');
+      conn.leave();
+      connRef.current = null;
     };
-  }, [socket, room.id, config.username, config.avatar, config.durationSeconds, pushToast]);
+  }, [room.id, config.username, config.avatar, config.durationSeconds, pushToast]);
 
   // Sinkronkan status / target / timer setiap kali berubah.
   useEffect(() => {
     if (!joined) return;
-    socket.emit('update_status', { status, task, timer: timerRef.current.getSnapshot() });
-  }, [socket, joined, status, task, timer.running, timer.runId]);
+    connRef.current?.updateStatus({ status, task, timer: timerRef.current.getSnapshot() });
+  }, [joined, status, task, timer.running, timer.runId]);
 
   /* --------------------------- Idle detection --------------------------- */
 
@@ -282,7 +253,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
       const counted = auto || elapsedMs >= 60_000;
       if (counted) {
         incrementSessions();
-        socket.emit('complete_session', { roomId: room.id });
+        connRef.current?.completeSession();
         getAmbientEngine().playChime();
       }
       autoIdleRef.current = false;
@@ -290,7 +261,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
       setOpenId(null);
       setCompletion({ seconds: elapsedMs / 1000, counted, completedAt: Date.now() });
     },
-    [commitFocus, room.id, socket],
+    [commitFocus],
   );
 
   // Timer mencapai 00:00 -> sesi selesai.
@@ -309,9 +280,9 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
   const exitRoom = useCallback(() => {
     if (!completedRef.current) commitFocus(timerRef.current.getElapsedMs());
     clearSessionConfig(room.id);
-    socket.emit('leave_room');
+    connRef.current?.leave();
     router.push('/');
-  }, [commitFocus, room.id, router, socket]);
+  }, [commitFocus, room.id, router]);
 
   useEffect(() => {
     const onHide = () => {
@@ -327,7 +298,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
   };
 
   const sendReaction = (targetSocketId: string, reactionType: ReactionType) => {
-    socket.emit('send_reaction', { targetSocketId, reactionType });
+    connRef.current?.sendReaction(targetSocketId, reactionType);
   };
 
   /* --------------------------- Popover control --------------------------- */
@@ -385,7 +356,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
 
   /* -------------------------------- View -------------------------------- */
 
-  const myId = selfId ?? socket.id ?? null;
+  const myId = selfId;
   const serverNow = Date.now() + serverOffset;
   const sortedUsers = useMemo(() => {
     const list = [...users];
@@ -431,7 +402,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
 
           <button
             type="button"
-            onClick={() => socket.emit('toggle_demo_bots', { enabled: !demoBots })}
+            onClick={() => connRef.current?.toggleDemoBots(!demoBots)}
             disabled={!joined}
             className={`flex items-center gap-1.5 text-xs transition-all duration-500 ease-out disabled:opacity-40 ${
               demoBots ? 'text-[#C88A55]' : 'text-[#8E877D] hover:text-[#EAE4D9]'
@@ -482,7 +453,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
           {!connected && users.length === 0 && (
             <p className="mb-8 flex items-center gap-2 text-xs text-[#8E877D]">
               <WifiOff className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Menghubungkan ke server real-time (port 3001)…
+              Menghubungkan ke layanan real-time…
             </p>
           )}
 
@@ -510,7 +481,7 @@ export default function RoomSession({ room, config, onConfigChange }: RoomSessio
               Ruangan ini masih lengang. Buka tab lain, ajak seorang rekan, atau aktifkan{' '}
               <button
                 type="button"
-                onClick={() => socket.emit('toggle_demo_bots', { enabled: true })}
+                onClick={() => connRef.current?.toggleDemoBots(true)}
                 className="border-b border-[#8E877D]/50 text-[#EAE4D9] transition-colors hover:border-[#C88A55] hover:text-[#C88A55]"
               >
                 Demo Bots
